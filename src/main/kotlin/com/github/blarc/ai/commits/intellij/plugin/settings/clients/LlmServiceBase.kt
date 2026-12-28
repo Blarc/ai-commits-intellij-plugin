@@ -5,6 +5,7 @@ import com.github.blarc.ai.commits.intellij.plugin.AICommitsVcsUtils.computeDiff
 import com.github.blarc.ai.commits.intellij.plugin.AICommitsVcsUtils.getCommonBranch
 import com.github.blarc.ai.commits.intellij.plugin.AICommitsVcsUtils.getLastCommitChanges
 import com.github.blarc.ai.commits.intellij.plugin.AICommitsVcsUtils.getPreviousCommitMessages
+import com.github.blarc.ai.commits.intellij.plugin.AICommitsVcsUtils.getSelectedChangesForCommit
 import com.github.blarc.ai.commits.intellij.plugin.notifications.Notification
 import com.github.blarc.ai.commits.intellij.plugin.notifications.sendNotification
 import com.github.blarc.ai.commits.intellij.plugin.settings.ProjectSettings
@@ -39,7 +40,9 @@ abstract class LlmServiceBase<C : LlmClientConfiguration>(protected val coroutin
         project: Project
     ): Pair<String, String>? {
         val commitContext = commitWorkflowHandler.workflow.commitContext
-        val includedChanges = commitWorkflowHandler.ui.getIncludedChanges().toMutableList()
+        val includedChanges = withContext(Dispatchers.EDT) {
+            getSelectedChangesForCommit(project, commitWorkflowHandler.ui)
+        }.toMutableList()
 
         if (commitContext.isAmendCommitMode) {
             includedChanges += getLastCommitChanges(project)

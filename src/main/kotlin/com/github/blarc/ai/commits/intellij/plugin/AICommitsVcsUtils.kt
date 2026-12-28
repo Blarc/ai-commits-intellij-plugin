@@ -6,6 +6,10 @@ import com.intellij.openapi.diff.impl.patch.UnifiedDiffWriter
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vcs.ProjectLevelVcsManager
 import com.intellij.openapi.vcs.changes.Change
+import com.intellij.openapi.vcs.changes.ChangesViewWorkflowManager
+import com.intellij.openapi.vcs.changes.CurrentContentRevision
+import com.intellij.openapi.vcs.impl.PartialChangesUtil
+import com.intellij.vcs.commit.CommitWorkflowUi
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.vcsUtil.VcsUtil
@@ -48,6 +52,19 @@ object AICommitsVcsUtils {
                 }
             }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
         }
+    }
+
+    fun getSelectedChangesForCommit(project: Project, ui: CommitWorkflowUi): List<Change> {
+        val includedChanges = PartialChangesUtil.wrapPartialChanges(project, ui.getIncludedChanges())
+        val includedUnversioned = ui.getIncludedUnversionedFiles()
+            .map { filePath -> Change(null, CurrentContentRevision.create(filePath)) }
+        return includedChanges + includedUnversioned
+    }
+
+    fun getSelectedChangesInCommitToolWindow(project: Project): List<Change>? {
+        val ui = runCatching { ChangesViewWorkflowManager.getInstance(project).commitWorkflowHandler?.ui }
+            .getOrNull() ?: return null
+        return getSelectedChangesForCommit(project, ui)
     }
 
     fun computeDiff(
