@@ -24,9 +24,19 @@ class ProjectSettings : PersistentStateComponent<ProjectSettings?> {
 
     companion object {
         const val SERVICE_NAME = "com.github.blarc.ai.commits.intellij.plugin.settings.ProjectSettings"
+        const val DEFAULT_MAX_DIFF_SIZE = 30_000
     }
 
     var projectExclusions: Set<String> = setOf()
+
+    @Attribute
+    var excludeGitIgnoredFiles: Boolean = true
+
+    @Attribute
+    var summarizeBinaryAndDeletedFiles: Boolean = true
+
+    @Attribute
+    var maxDiffSize: Int = DEFAULT_MAX_DIFF_SIZE
 
     @Attribute
     var activeLlmClientId: String? = null
