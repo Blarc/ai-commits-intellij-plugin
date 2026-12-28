@@ -19,8 +19,18 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.idea.svn.SvnUtil
 import org.jetbrains.idea.svn.SvnVcs
 import java.io.StringWriter
+import com.github.blarc.ai.commits.intellij.plugin.settings.ProjectSettings
+import com.intellij.openapi.components.service
+import com.intellij.openapi.util.io.FileUtil
+import com.intellij.openapi.vcs.changes.BinaryContentRevision
+import git4idea.commands.Git
+import git4idea.commands.GitCommand
+import git4idea.commands.GitLineHandler
 
 object AICommitsVcsUtils {
+
+    private const val GIT_CHECK_IGNORE_CHUNK_SIZE = 200
+    private const val MAX_LISTED_FILES = 200
 
     suspend fun getCommonBranch(changes: List<Change>, project: Project): String? {
         return withContext(Dispatchers.IO) {
@@ -55,6 +65,8 @@ object AICommitsVcsUtils {
         reversePatch: Boolean,
         project: Project
     ): String {
+        val settings = project.service<ProjectSettings>()
+
         // go through included changes, create a map of the repository to changes and discard nulls
         val changesByRepository = includedChanges
             .filter {
@@ -71,23 +83,109 @@ object AICommitsVcsUtils {
             }
             .filter { !it.second.isSubmoduleChange(project) }
             .groupBy({ it.first }, { it.second })
+            .mapValues { (vcsRoot, changes) ->
+                if (settings.excludeGitIgnoredFiles) removeGitIgnored(project, vcsRoot, changes) else changes
+            }
+            .filterValues { it.isNotEmpty() }
 
+        val changedFiles = mutableListOf<String>()
 
         // compute diff for each repository
-        return changesByRepository
+        val diff = changesByRepository
             .map { (vcsRoot, changes) ->
-                val filePatches = IdeaTextPatchBuilder.buildPatch(
-                    project,
-                    changes,
-                    vcsRoot.toNioPath(), reversePatch, true
-                )
+                changes.forEach { changedFiles += "${changeTypeLetter(it)} ${relativePath(vcsRoot, it)}" }
+
+                val (summarizedChanges, patchedChanges) = if (settings.summarizeBinaryAndDeletedFiles) {
+                    changes.partition { it.type == Change.Type.DELETED || it.isBinary() }
+                } else {
+                    emptyList<Change>() to changes
+                }
 
                 val stringWriter = StringWriter()
                 stringWriter.write("Repository: ${vcsRoot.path}\n")
-                UnifiedDiffWriter.write(project, filePatches, stringWriter, "\n", null)
+                summarizedChanges.forEach { stringWriter.write(summaryLine(vcsRoot, it) + "\n") }
+
+                if (patchedChanges.isNotEmpty()) {
+                    val filePatches = IdeaTextPatchBuilder.buildPatch(
+                        project,
+                        patchedChanges,
+                        vcsRoot.toNioPath(), reversePatch, true
+                    )
+                    UnifiedDiffWriter.write(project, filePatches, stringWriter, "\n", null)
+                }
                 stringWriter.toString()
             }
             .joinToString("\n")
+
+        return limitDiffSize(diff, changedFiles, settings.maxDiffSize)
+    }
+
+    private fun removeGitIgnored(project: Project, vcsRoot: VirtualFile, changes: List<Change>): List<Change> {
+        if (GitRepositoryManager.getInstance(project).getRepositoryForRootQuick(vcsRoot) == null) {
+            return changes
+        }
+
+        val ignoredPaths = mutableSetOf<String>()
+        changes.mapNotNull { it.filePath() }.distinct().chunked(GIT_CHECK_IGNORE_CHUNK_SIZE).forEach { filePaths ->
+            val handler = GitLineHandler(project, vcsRoot, GitCommand.CHECK_IGNORE).apply {
+                setSilent(true)
+                addParameters("--no-index")
+                endOptions()
+                addRelativePaths(filePaths)
+            }
+            val result = Git.getInstance().runCommand(handler)
+            if (!result.success(0, 1)) {
+                return changes
+            }
+            ignoredPaths += result.output.map { it.trim() }.filter { it.isNotEmpty() }
+        }
+
+        if (ignoredPaths.isEmpty()) return changes
+        return changes.filterNot { relativePath(vcsRoot, it) in ignoredPaths }
+    }
+
+    private fun Change.isBinary(): Boolean {
+        return beforeRevision is BinaryContentRevision ||
+                afterRevision is BinaryContentRevision ||
+                filePath()?.fileType?.isBinary == true
+    }
+
+    private fun relativePath(vcsRoot: VirtualFile, change: Change): String {
+        val path = change.filePath()?.path ?: return ""
+        return FileUtil.getRelativePath(vcsRoot.path, path, '/') ?: path
+    }
+
+    private fun changeTypeLetter(change: Change): String = when (change.type) {
+        Change.Type.NEW -> "A"
+        Change.Type.DELETED -> "D"
+        Change.Type.MOVED -> "R"
+        else -> "M"
+    }
+
+    private fun summaryLine(vcsRoot: VirtualFile, change: Change): String {
+        val path = relativePath(vcsRoot, change)
+        return when {
+            change.type == Change.Type.DELETED -> "Deleted file: $path"
+            change.type == Change.Type.NEW -> "Binary file added: $path"
+            else -> "Binary file changed: $path"
+        }
+    }
+
+    private fun limitDiffSize(diff: String, changedFiles: List<String>, maxSize: Int): String {
+        if (maxSize <= 0 || diff.length <= maxSize) return diff
+
+        val cutIndex = diff.lastIndexOf('\n', maxSize).takeIf { it > 0 } ?: maxSize
+        return buildString {
+            append("Note: the diff is too large and was truncated to ${cutIndex} of ${diff.length} characters.\n")
+            append("All changed files:\n")
+            changedFiles.take(MAX_LISTED_FILES).forEach { append("  ").append(it).append('\n') }
+            if (changedFiles.size > MAX_LISTED_FILES) {
+                append("  ... and ${changedFiles.size - MAX_LISTED_FILES} more\n")
+            }
+            append('\n')
+            append(diff, 0, cutIndex)
+            append("\n[... diff truncated ...]\n")
+        }
     }
 
     suspend fun getLastCommitChanges(project: Project): List<Change> =

@@ -8,6 +8,8 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.ui.ToolbarDecorator
 import com.intellij.ui.dsl.builder.Align
+import com.intellij.ui.dsl.builder.bindIntText
+import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.ui.dsl.builder.text
@@ -63,6 +65,23 @@ class ExclusionsConfigurable(val project: Project) : BoundConfigurable(message("
                             .createPanel()
             ).align(Align.FILL)
         }.resizableRow()
+
+        val projectSettings = project.service<ProjectSettings>()
+        row {
+            checkBox(message("settings.exclusions.project.gitignore"))
+                .bindSelected(projectSettings::excludeGitIgnoredFiles)
+            contextHelp(message("settings.exclusions.project.gitignore.contextHelp"))
+        }
+        row {
+            checkBox(message("settings.exclusions.project.summarizeBinaryAndDeleted"))
+                .bindSelected(projectSettings::summarizeBinaryAndDeletedFiles)
+            contextHelp(message("settings.exclusions.project.summarizeBinaryAndDeleted.contextHelp"))
+        }
+        row(message("settings.exclusions.project.maxDiffSize")) {
+            intTextField(0..10_000_000)
+                .bindIntText(projectSettings::maxDiffSize)
+            contextHelp(message("settings.exclusions.project.maxDiffSize.contextHelp"))
+        }
     }
 
     private fun createTableModel(): ListTableModel<String> = ListTableModel(
