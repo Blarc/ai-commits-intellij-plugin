@@ -5,6 +5,7 @@ import com.github.blarc.ai.commits.intellij.plugin.AICommitsBundle.message
 import com.github.blarc.ai.commits.intellij.plugin.AICommitsVcsUtils.computeDiff
 import com.github.blarc.ai.commits.intellij.plugin.AICommitsVcsUtils.getCommonBranch
 import com.github.blarc.ai.commits.intellij.plugin.AICommitsVcsUtils.getPreviousCommitMessages
+import com.github.blarc.ai.commits.intellij.plugin.AICommitsVcsUtils.getSelectedChangesInCommitToolWindow
 import com.github.blarc.ai.commits.intellij.plugin.settings.AppSettings2
 import com.intellij.ide.DataManager
 import com.intellij.openapi.actionSystem.CommonDataKeys
@@ -213,7 +214,8 @@ class PromptTable(private val cs: CoroutineScope) {
         }
 
         private fun getChangesAndSetPreview(project: Project) = cs.launch(Dispatchers.IO + ModalityState.stateForComponent(rootPane).asContextElement()) {
-            changes = ChangeListManager.getInstance(project).allChanges.toList()
+            changes = withContext(Dispatchers.EDT) { getSelectedChangesInCommitToolWindow(project) }
+                ?: ChangeListManager.getInstance(project).allChanges.toList()
             branch = getCommonBranch(changes, project)
             diff = computeDiff(changes, true, project)
             setPreview(prompt.content, promptHintTextField.text, prompt.numberOfPreviousCommits)
