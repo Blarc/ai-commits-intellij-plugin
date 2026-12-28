@@ -17,8 +17,13 @@ import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.StreamingChatModel
 import dev.langchain4j.model.chat.response.ChatResponse
+import dev.langchain4j.model.chat.response.PartialResponse
+import dev.langchain4j.model.chat.response.PartialResponseContext
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler
+import dev.langchain4j.model.chat.response.StreamingHandle
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.DefaultComboBoxModel
 
 abstract class LlmClientService<C : LlmClientConfiguration>(private val cs: CoroutineScope)
@@ -66,9 +71,15 @@ abstract class LlmClientService<C : LlmClientConfiguration>(private val cs: Coro
                     commitWorkflowHandler, project
                 ) ?: return@withBackgroundProgress
 
+                var lastSetCommitMessage: String? = null
+
                 makeRequest(clientConfiguration, prompt, onSuccess = {
                     withContext(Dispatchers.EDT) {
+                        if (lastSetCommitMessage != null && commitWorkflowHandler.getCommitMessage() != lastSetCommitMessage) {
+                            throw CancellationException("Commit message was changed by the user")
+                        }
                         clientConfiguration.setCommitMessage(commitWorkflowHandler, prompt, it)
+                        lastSetCommitMessage = commitWorkflowHandler.getCommitMessage()
                     }
                     AppSettings2.instance.recordHit()
                 }, onError = {
@@ -101,6 +112,8 @@ abstract class LlmClientService<C : LlmClientConfiguration>(private val cs: Coro
     private suspend fun makeRequestWithTryCatch(function: suspend () -> Unit, onError: suspend (r: String) -> Unit) {
         try {
             function()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: IllegalArgumentException) {
             onError(message("settings.verify.invalid", e.message ?: message("unknown-error")))
         } catch (e: Exception) {
@@ -123,37 +136,59 @@ abstract class LlmClientService<C : LlmClientConfiguration>(private val cs: Coro
     }
 
     private suspend fun sendStreamingRequest(streamingModel: StreamingChatModel, text: String, onSuccess: suspend (r: String) -> Unit) {
-        var response = ""
         val completionDeferred = CompletableDeferred<String>()
+        val partialResponses = Channel<String>(Channel.CONFLATED)
+        val streamingHandle = AtomicReference<StreamingHandle?>(null)
 
-        withContext(Dispatchers.IO) {
-            streamingModel.chat(
-                listOf(
-                    UserMessage.from(
-                        "user",
-                        text
-                    )
-                ),
-                object : StreamingChatResponseHandler {
-                    override fun onPartialResponse(partialResponse: String?) {
-                        response += partialResponse
-                        cs.launch {
-                            onSuccess(response)
-                        }
-                    }
+        val handler = object : StreamingChatResponseHandler {
+            private val response = StringBuilder()
 
-                    override fun onCompleteResponse(completeResponse: ChatResponse) {
-                        completionDeferred.complete(completeResponse.aiMessage().text())
-                    }
+            override fun onPartialResponse(partialResponse: PartialResponse, context: PartialResponseContext) {
+                streamingHandle.set(context.streamingHandle())
+                onPartialText(partialResponse.text())
+            }
 
-                    override fun onError(error: Throwable) {
-                        completionDeferred.completeExceptionally(error)
-                    }
+            override fun onPartialResponse(partialResponse: String?) {
+                onPartialText(partialResponse)
+            }
+
+            private fun onPartialText(partialText: String?) {
+                if (completionDeferred.isCompleted) {
+                    streamingHandle.get()?.cancel()
+                    return
                 }
-            )
-            // This throws exception if completionDeferred.completeExceptionally(error) is called
-            // which is handled by the function calling this function
-            onSuccess(completionDeferred.await())
+                response.append(partialText.orEmpty())
+                partialResponses.trySend(response.toString())
+            }
+
+            override fun onCompleteResponse(completeResponse: ChatResponse) {
+                completionDeferred.complete(completeResponse.aiMessage().text())
+                partialResponses.close()
+            }
+
+            override fun onError(error: Throwable) {
+                completionDeferred.completeExceptionally(error)
+                partialResponses.close()
+            }
+        }
+
+        try {
+            coroutineScope {
+                launch(Dispatchers.IO) {
+                    streamingModel.chat(listOf(UserMessage.from("user", text)), handler)
+                }
+                for (partialResponse in partialResponses) {
+                    onSuccess(partialResponse)
+                }
+                // This throws exception if completionDeferred.completeExceptionally(error) is called
+                // which is handled by the function calling this function
+                onSuccess(completionDeferred.await())
+            }
+        } finally {
+            if (!completionDeferred.isCompleted) {
+                completionDeferred.cancel()
+                streamingHandle.get()?.cancel()
+            }
         }
     }
 
